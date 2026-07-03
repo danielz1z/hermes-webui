@@ -1749,7 +1749,14 @@ def _get_or_materialize_session(sid: str):
     # record — agent rows normalize messaging sources without setting read_only,
     # and state.db (not a WebUI sidecar) is the source of truth for them, so
     # materializing a writable sidecar would fork the title/state.
-    if cli_meta.get("read_only") or _is_messaging_session_record(cli_meta):
+    #
+    # Exception: when browser chat executes on the Hermes gateway
+    # (webui_chat_backend=gateway, see api/gateway_chat.py), turns persist
+    # into the same SessionDB the messaging platforms reload each turn, so
+    # the lightweight messaging sidecar below is a viewport, not a fork.
+    if cli_meta.get("read_only"):
+        raise PermissionError("read-only imported session")
+    if _is_messaging_session_record(cli_meta) and not webui_gateway_chat_enabled(get_config()):
         raise PermissionError("read-only imported session")
 
     # Preserve source metadata fields
@@ -13268,7 +13275,15 @@ def _handle_chat_start(handler, body, diag=None):
         try:
             s = get_session(body["session_id"])
         except KeyError:
-            return bad(handler, "Session not found", 404)
+            # Agent-store sessions (CLI/desktop/cron — and messaging when the
+            # gateway chat backend owns execution) materialize on first write
+            # instead of 404ing; the sidebar already lists them.
+            try:
+                s = _get_or_materialize_session(body["session_id"])
+            except PermissionError:
+                return bad(handler, "Session is read-only (agent-owned); continue it on its home platform", 403)
+            except KeyError:
+                return bad(handler, "Session not found", 404)
         diag.stage("validate_profile") if diag else None
         requested_profile = str(body.get("profile") or "").strip()
         if requested_profile:
