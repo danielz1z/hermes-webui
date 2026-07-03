@@ -420,30 +420,45 @@ def _run_gateway_chat_streaming(
             except Exception:
                 logger.debug("Failed to filter gateway display context markers", exc_info=True)
                 display_context = previous_context
-            display = merge_session_messages_append_only(
-                list(getattr(s, "messages", None) or []),
-                display_context,
-            )
+            is_messaging_sidecar = False
             try:
-                from api.streaming import _merge_display_messages_after_agent_result
+                from api.routes import _is_messaging_session_record
 
-                s.messages = _merge_display_messages_after_agent_result(
-                    display,
-                    previous_context,
-                    s.context_messages,
-                    str(msg_text or ""),
-                )
+                is_messaging_sidecar = _is_messaging_session_record(s)
             except Exception:
-                logger.debug("Failed to merge gateway display transcript", exc_info=True)
-                # Avoid duplicating the eager-save checkpointed user message.
-                if display:
-                    latest = display[-1]
-                    if isinstance(latest, dict) and latest.get("role") == "user":
-                        latest_text = " ".join(str(latest.get("content") or "").split())
-                        msg_norm = " ".join(str(msg_text or "").split())
-                        if latest_text == msg_norm:
-                            display = display[:-1]
-                s.messages = display + [user_msg, assistant_msg]
+                is_messaging_sidecar = False
+            if is_messaging_sidecar:
+                # state.db owns the transcript for messaging sessions (the
+                # gateway persisted this turn before the HTTP call returned).
+                # Keeping a sidecar copy would double every turn in
+                # _merged_session_messages_for_display: the two copies carry
+                # different timestamps, so the merge key never collapses them.
+                pass
+            else:
+                display = merge_session_messages_append_only(
+                    list(getattr(s, "messages", None) or []),
+                    display_context,
+                )
+                try:
+                    from api.streaming import _merge_display_messages_after_agent_result
+
+                    s.messages = _merge_display_messages_after_agent_result(
+                        display,
+                        previous_context,
+                        s.context_messages,
+                        str(msg_text or ""),
+                    )
+                except Exception:
+                    logger.debug("Failed to merge gateway display transcript", exc_info=True)
+                    # Avoid duplicating the eager-save checkpointed user message.
+                    if display:
+                        latest = display[-1]
+                        if isinstance(latest, dict) and latest.get("role") == "user":
+                            latest_text = " ".join(str(latest.get("content") or "").split())
+                            msg_norm = " ".join(str(msg_text or "").split())
+                            if latest_text == msg_norm:
+                                display = display[:-1]
+                    s.messages = display + [user_msg, assistant_msg]
             s.active_stream_id = None
             s.pending_user_message = None
             s.pending_attachments = None
@@ -452,7 +467,20 @@ def _run_gateway_chat_streaming(
             s.model = model
             s.model_provider = model_provider
             s.save()
-        gateway_session_payload = s.compact() | {"messages": s.messages, "tool_calls": []}
+        payload_messages = s.messages
+        if is_messaging_sidecar:
+            # Serve the merged single-source transcript: the sidecar carries no
+            # copy of messaging turns, so read the fresh state.db rows instead.
+            try:
+                from api.models import get_cli_session_messages
+                from api.routes import _merged_session_messages_for_display
+
+                payload_messages = _merged_session_messages_for_display(
+                    s, get_cli_session_messages(session_id)
+                )
+            except Exception:
+                logger.debug("Failed to build merged messaging transcript", exc_info=True)
+        gateway_session_payload = s.compact() | {"messages": payload_messages, "tool_calls": []}
         put_gateway_event("done", {"session": redact_session_data(gateway_session_payload), "usage": usage})
         put_gateway_event("stream_end", {"session_id": session_id})
     except urllib.error.HTTPError as exc:
