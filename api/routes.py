@@ -4871,24 +4871,61 @@ def _handle_session_anchor_scene(handler, body):
     return j(handler, {"ok": True, "message_index": idx, "message_ref": ref})
 
 
-def _get_or_materialize_session(sid: str, *, refresh_cli_messages: bool = False):
-    """Get a session, materializing from CLI/agent metadata if not in WebUI store.
+def _get_or_materialize_session(
+    sid: str,
+    *,
+    refresh_cli_messages: bool = False,
+    allow_messaging_viewport: bool = False,
+):
+    """Get/materialize a mutable session under an explicit ownership grant.
 
-    Mirrors the fallback logic in /api/session/archive (routes.py:~8530).
+    Messaging-origin sessions remain foreign-owned for every ordinary mutation
+    route. ``allow_messaging_viewport`` is passed only by a chat start that has
+    already pinned Gateway as its execution owner. That path is serialized by
+    the per-session lock and rebound to the canonical cache object before the
+    stream-start lock is reacquired, preventing parallel first materialization
+    from creating stale Session objects.
+    """
+    if not allow_messaging_viewport:
+        return _get_or_materialize_session_unlocked(
+            sid,
+            refresh_cli_messages=refresh_cli_messages,
+            allow_messaging_viewport=False,
+        )
+
+    with _get_session_agent_lock(sid):
+        s = _get_or_materialize_session_unlocked(
+            sid,
+            refresh_cli_messages=refresh_cli_messages,
+            allow_messaging_viewport=True,
+        )
+        try:
+            return get_session(sid)
+        except KeyError:
+            return s
+
+
+def _get_or_materialize_session_unlocked(
+    sid: str,
+    *,
+    refresh_cli_messages: bool = False,
+    allow_messaging_viewport: bool = False,
+):
+    """Implementation for ``_get_or_materialize_session``.
+
     Raises:
         KeyError: session not found in any store
-        PermissionError: session is read-only (messaging/Claude Code)
+        PermissionError: the selected execution path does not own mutation
     """
     try:
         s = get_session(sid)
         s = _ensure_full_session_before_mutation(sid, s)
-        # Read-only guard on the happy path too: an already-stored read-only /
-        # imported session must not be mutated via rename/update/move
-        # (Session.save() does not enforce this). Scope this to the explicit
-        # read_only flag — a stored messaging session already owns its sidecar,
-        # so the messaging-fork concern only applies to the materialize fallback
-        # below (and the heuristic record-check would mis-trip on mock sessions).
+        # Explicitly read-only imports must never be mutated. Messaging sidecars
+        # are mutable only under the explicit chat-start ownership grant; every
+        # shared metadata/mutation route calls this helper without that grant.
         if getattr(s, "read_only", False):
+            raise PermissionError("read-only imported session")
+        if _is_messaging_session_record(s) and not allow_messaging_viewport:
             raise PermissionError("read-only imported session")
         # A previously-persisted subagent sidecar (#5307) is view-only and
         # owned by the delegate runner — even if it was stored with
@@ -4938,12 +4975,16 @@ def _get_or_materialize_session(sid: str, *, refresh_cli_messages: bool = False)
     if not cli_meta:
         raise KeyError(sid)
 
-    # Read-only guard: messaging sessions and Claude Code imports cannot be
-    # mutated. Reject BOTH an explicit read_only flag AND any messaging-source
-    # record — agent rows normalize messaging sources without setting read_only,
-    # and state.db (not a WebUI sidecar) is the source of truth for them, so
-    # materializing a writable sidecar would fork the title/state.
-    if cli_meta.get("read_only") or _is_messaging_session_record(cli_meta):
+    # Explicitly read-only imports stay immutable under every execution backend.
+    if cli_meta.get("read_only"):
+        raise PermissionError("read-only imported session")
+
+    # Messaging sessions normally remain foreign-owned and read-only. The narrow
+    # exception is Gateway-backed browser chat: Gateway owns execution and writes
+    # the turn to the same Hermes state.db used by the messaging surface, so the
+    # lightweight WebUI sidecar below is only a viewport/metadata record rather
+    # than a second transcript owner.
+    if _is_messaging_session_record(cli_meta) and not allow_messaging_viewport:
         raise PermissionError("read-only imported session")
 
     # Preserve source metadata fields
@@ -12520,10 +12561,24 @@ def handle_get(handler, parsed) -> bool:
             if synth is None:
                 # 'no_foreign_state' / 'invalid_sid' — nothing to render.
                 return bad(handler, "Session not found", 404)
-            # Build the legacy dict response from the synthesized Session so
-            # the wire shape stays byte-equivalent to the previous inline
-            # synthesis (the frontend has been reading these exact keys).
+            # Keep the synthesized foreign-session fallback on the same wire
+            # pagination contract as ordinary WebUI sidecars. This path is the
+            # first open for CLI/messaging history, so returning the full
+            # transcript here defeats Hermex's lazy loading and can serialize
+            # multi-megabyte histories before the first screen appears.
             msgs = list(synth.messages or [])
+            if load_messages:
+                page_msgs, messages_offset = _message_window_for_display(
+                    msgs,
+                    msg_limit=msg_limit,
+                    msg_before=msg_before,
+                    expand_renderable=expand_renderable,
+                )
+                if msg_limit is not None:
+                    page_msgs = _messages_for_limited_payload(page_msgs)
+            else:
+                page_msgs = []
+                messages_offset = 0
             sess = {
                 "session_id": synth.session_id,
                 "title": synth.title,
@@ -12563,11 +12618,21 @@ def handle_get(handler, parsed) -> bool:
                 # sessions and the user only discovers the block at
                 # POST time with a confusing 403.
                 "read_only": bool(getattr(synth, "read_only", False)),
-                "messages": msgs,
+                "messages": page_msgs,
                 "tool_calls": [],
+                "_messages_truncated": bool(
+                    load_messages and msg_limit is not None and messages_offset > 0
+                ),
+                "_messages_offset": messages_offset,
             }
+            # Todo state is session metadata, not page-local transcript state;
+            # derive it from the complete synthesized history as before.
             attach_todo_state(sess, msgs)
             sess = _merge_cli_sidebar_metadata(sess, cli_meta)
+            # _merge_cli_sidebar_metadata also exposes the store's raw transport
+            # count as actual_message_count. Pagination uses the deduplicated
+            # display coordinate space represented by msgs.
+            sess["message_count"] = len(msgs)
             return j(handler, {"session": redact_session_data(sess)})
 
     if parsed.path == "/api/session/lineage/report":
@@ -20207,6 +20272,7 @@ def _prepare_chat_start_session_for_stream(
     stream_id: str,
     started_at: float | None = None,
     source: str = "webui",
+    checkpoint_user_message: bool = True,
 ):
     """Persist chat-start state according to webui.session_save_mode.
 
@@ -20214,8 +20280,10 @@ def _prepare_chat_start_session_for_stream(
     fields but leave the display transcript empty until the agent merges the
     result. ``eager`` additionally writes the current user turn into messages so
     a process restart immediately after /api/chat/start preserves the prompt as
-    a normal session message. Empty sessions are never saved here because this
-    helper only runs after a non-empty message is validated.
+    a normal session message. External transcript owners pass
+    ``checkpoint_user_message=False`` so no shrinkable duplicate or recovery
+    backup is created in the sidecar. Empty sessions are never saved here because
+    this helper only runs after a non-empty message is validated.
     """
     s.workspace = workspace
     s.model = model
@@ -20230,7 +20298,7 @@ def _prepare_chat_start_session_for_stream(
         provisional_title = _provisional_title_from_prompt(msg, current_title or "Untitled")
         if provisional_title and not _is_default_or_empty_session_title(provisional_title):
             s.title = provisional_title
-    if get_webui_session_save_mode() == "eager":
+    if checkpoint_user_message and get_webui_session_save_mode() == "eager":
         _checkpoint_user_message_for_eager_session_save(
             s,
             msg,
@@ -20366,9 +20434,15 @@ def _start_chat_stream_for_session(
     goal_related: bool = False,
     source: str = "webui",
     moa_config=None,
+    backend_is_gateway: bool | None = None,
 ):
     """Persist pending state, register an SSE channel, and start an agent turn."""
     attachments = attachments or []
+    if backend_is_gateway is None:
+        backend_is_gateway = webui_gateway_chat_enabled(get_config())
+    canonical_messaging_session = bool(
+        backend_is_gateway and _is_messaging_session_record(s)
+    )
     # Prevent duplicate runs in the same session while a stream is still active.
     # This commonly happens after page refresh/reconnect races and can produce
     # duplicated clarify cards for what appears to be a single user request.
@@ -20437,6 +20511,7 @@ def _start_chat_stream_for_session(
                     model_provider=model_provider,
                     stream_id=stream_id,
                     source=source,
+                    checkpoint_user_message=not canonical_messaging_session,
                 )
                 break
         if needs_stale_cleanup:
@@ -20486,9 +20561,10 @@ def _start_chat_stream_for_session(
     if goal_related:
         STREAM_GOAL_RELATED[stream_id] = True
     diag.stage("worker_thread_start") if diag else None
-    backend_is_gateway = webui_gateway_chat_enabled(get_config())
     worker_target = _run_gateway_chat_streaming if backend_is_gateway else _run_agent_streaming
     worker_kwargs = {"model_provider": model_provider, "goal_related": goal_related}
+    if backend_is_gateway:
+        worker_kwargs["canonical_messaging_session"] = canonical_messaging_session
     if moa_config and not backend_is_gateway:
         worker_kwargs["moa_config"] = moa_config
     thr = threading.Thread(
@@ -20564,6 +20640,24 @@ def _runtime_adapter_goal_action(goal_args: str) -> str:
     return "set"
 
 
+def _chat_start_gateway_backend_selected() -> bool:
+    """Pin whether a browser chat start is owned by Gateway.
+
+    Runtime adapters take precedence over the legacy/Gateway worker selector.
+    Resolve that precedence once before a messaging viewport is admitted, then
+    pass the decision through stream startup so a mid-request configuration
+    change cannot switch transcript owners.
+    """
+    from api.runtime_adapter import (
+        runtime_adapter_enabled,
+        runtime_adapter_runner_enabled,
+    )
+
+    if runtime_adapter_enabled() or runtime_adapter_runner_enabled():
+        return False
+    return webui_gateway_chat_enabled(get_config())
+
+
 def _start_run(
     s,
     *,
@@ -20577,6 +20671,7 @@ def _start_run(
     route: str,
     diag=None,
     moa_config=None,
+    backend_is_gateway: bool | None = None,
 ):
     """Shared start-run helper for /api/chat/start and start_session_turn.
 
@@ -20604,7 +20699,9 @@ def _start_run(
         runtime_adapter_runner_enabled,
     )
 
-    if runtime_adapter_enabled() or runtime_adapter_runner_enabled():
+    if backend_is_gateway is not True and (
+        runtime_adapter_enabled() or runtime_adapter_runner_enabled()
+    ):
         def _legacy_start_run(request: StartRunRequest) -> dict:
             return _start_chat_stream_for_session(
                 s,
@@ -20617,6 +20714,7 @@ def _start_run(
                 diag=diag,
                 source=request.source or source,
                 moa_config=moa_config,
+                backend_is_gateway=backend_is_gateway,
             )
 
         def _legacy_adapter_factory():
@@ -20657,6 +20755,7 @@ def _start_run(
         diag=diag,
         source=source,
         moa_config=moa_config,
+        backend_is_gateway=backend_is_gateway,
     )
 
 
@@ -21244,9 +21343,14 @@ def _handle_chat_start(handler, body, diag=None):
             require(body, "session_id")
         except ValueError as e:
             return bad(handler, str(e))
+        gateway_chat_enabled = _chat_start_gateway_backend_selected()
         diag.stage("get_session") if diag else None
         try:
-            s = _get_or_materialize_session(body["session_id"], refresh_cli_messages=True)
+            s = _get_or_materialize_session(
+                body["session_id"],
+                refresh_cli_messages=True,
+                allow_messaging_viewport=gateway_chat_enabled,
+            )
         except KeyError:
             # No WebUI sidecar. If this is a foreign-origin session (CLI,
             # TUI, Desktop) with recoverable state.db messages, claim it by
@@ -21371,7 +21475,6 @@ def _handle_chat_start(handler, body, diag=None):
         _pp_provider, _pp_default, _pp_cfg = _read_profile_model_config(s, requested_provider)
         explicit_model_pick = bool(body.get("explicit_model_pick"))
         moa_config = None
-        gateway_chat_enabled = webui_gateway_chat_enabled(get_config())
         if body.get("moa_config"):
             if gateway_chat_enabled:
                 return bad(handler, "MoA override is unavailable on gateway-backed sessions", 409)
@@ -21405,7 +21508,7 @@ def _handle_chat_start(handler, body, diag=None):
             profile_provider=catalog_profile_provider,
         )
         if model_provider == "moa" and moa_config is None:
-            if webui_gateway_chat_enabled(get_config()):
+            if gateway_chat_enabled:
                 return bad(handler, "MoA override is unavailable on gateway-backed sessions", 409)
             from api.commands import resolve_moa_config
 
@@ -21427,6 +21530,7 @@ def _handle_chat_start(handler, body, diag=None):
             "source": "webui",
             "route": "/api/chat/start",
             "diag": diag,
+            "backend_is_gateway": gateway_chat_enabled,
         }
         if not gateway_chat_enabled and moa_config is not None:
             start_run_kwargs["moa_config"] = moa_config

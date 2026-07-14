@@ -91,6 +91,35 @@ def test_eager_chat_start_checkpoints_first_user_message_before_thread(_isolate_
     assert on_disk["pending_user_message"] == "hello eager"
 
 
+def test_external_transcript_owner_skips_eager_checkpoint_and_recovery_backup(
+    _isolate_state, monkeypatch
+):
+    """Gateway-owned messaging turns never create a shrinkable sidecar row."""
+    monkeypatch.setattr(config, "cfg", {"webui": {"session_save_mode": "eager"}})
+    s = new_session(workspace=str(_isolate_state.parent))
+    s.session_source = "messaging"
+    s.source_tag = "telegram"
+
+    routes._prepare_chat_start_session_for_stream(
+        s,
+        msg="canonical elsewhere",
+        attachments=[],
+        workspace=str(_isolate_state.parent),
+        model=s.model,
+        model_provider=s.model_provider,
+        stream_id="stream_external_eager",
+        started_at=567.0,
+        checkpoint_user_message=False,
+    )
+
+    on_disk = json.loads(s.path.read_text(encoding="utf-8"))
+    assert on_disk["messages"] == []
+    assert on_disk["context_messages"] == []
+    assert on_disk["pending_user_message"] == "canonical elsewhere"
+    assert s.truncation_watermark is None
+    assert not s.path.with_suffix(".json.bak").exists()
+
+
 def test_eager_wal_repair_does_not_duplicate_checkpointed_user_message(_isolate_state, monkeypatch):
     s = Session(session_id="eager_repair", messages=[{"role": "user", "content": "survive"}])
     s.pending_user_message = "survive"

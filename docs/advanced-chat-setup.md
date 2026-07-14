@@ -90,6 +90,11 @@ browser UI.
 
 The bridge is best used by operators who already run Hermes Gateway/API Server
 locally and want browser-originated chat to use the same runtime/tool path as
-messaging surfaces. Attachments, cancellation, approvals, and clarify prompts
-still follow WebUI's current compatibility path and may not match every messaging
-surface until the runtime-adapter migration is complete.
+messaging surfaces. When Gateway-backed chat continues a messaging-origin
+session, Hermes `state.db` remains the canonical transcript; WebUI materializes
+only a lightweight metadata/viewport sidecar and reads the completed turn back
+from the agent store. Messaging sessions remain read-only under the default
+in-process backend, and records explicitly marked `read_only` are never made
+writable by Gateway mode. Attachments, cancellation, approvals, and clarify
+prompts still follow WebUI's current compatibility path and may not match every
+messaging surface until the runtime-adapter migration is complete.

@@ -440,8 +440,9 @@ def test_runner_local_chat_start_selection_does_not_fallback_to_legacy():
     start_idx = src.index("def _handle_chat_start")
     start_body = src[start_idx:src.index("def _resolve_chat_workspace_with_recovery", start_idx)]
 
-    flag_branch = "if runtime_adapter_enabled() or runtime_adapter_runner_enabled():"
+    flag_branch = "if backend_is_gateway is not True and ("
     assert flag_branch in helper_body
+    assert "runtime_adapter_enabled() or runtime_adapter_runner_enabled()" in helper_body
     assert "except NotImplementedError as exc:" in helper_body
     # The helper returns {"error": str(exc), "_status": 501}; the route then
     # maps that onto the legacy j(handler, {...}, status=501) response shape

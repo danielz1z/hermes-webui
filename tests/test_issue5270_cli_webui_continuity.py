@@ -262,8 +262,14 @@ def test_chat_start_refreshes_cli_messages_before_first_webui_turn(monkeypatch, 
 
     seen: dict[str, bool] = {}
 
-    def _fake_get_or_materialize_session(sid, *, refresh_cli_messages=False):
+    def _fake_get_or_materialize_session(
+        sid,
+        *,
+        refresh_cli_messages=False,
+        allow_messaging_viewport=False,
+    ):
         seen["refresh_cli_messages"] = refresh_cli_messages
+        assert allow_messaging_viewport is False
         assert sid == session.session_id
         return session
 

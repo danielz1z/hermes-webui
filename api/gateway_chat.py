@@ -558,6 +558,117 @@ def _clear_gateway_pending_state(session: Any, stream_id: str) -> None:
     session.save()
 
 
+def _canonical_message_identity(message: Any) -> tuple:
+    """Return a stable-enough identity for state.db before/after comparison."""
+    if not isinstance(message, dict):
+        return ("raw", repr(message))
+    for key in ("message_id", "stable_id", "id", "uuid"):
+        value = message.get(key)
+        if value not in (None, ""):
+            return ("id", key, str(value))
+    try:
+        content = json.dumps(
+            message.get("content"),
+            sort_keys=True,
+            ensure_ascii=False,
+            default=str,
+        )
+    except Exception:
+        content = repr(message.get("content"))
+    timestamp = message.get("timestamp", message.get("created_at"))
+    return ("row", str(message.get("role") or ""), content, str(timestamp or ""))
+
+
+def _canonical_message_text(message: Any) -> str:
+    if not isinstance(message, dict):
+        return ""
+    content = message.get("content")
+    if isinstance(content, str):
+        return " ".join(content.split())
+    if isinstance(content, list):
+        parts = []
+        for item in content:
+            if isinstance(item, str):
+                parts.append(item)
+            elif isinstance(item, dict):
+                text = item.get("text") or item.get("content")
+                if isinstance(text, str):
+                    parts.append(text)
+        return " ".join(" ".join(parts).split())
+    return " ".join(str(content or "").split())
+
+
+def _canonical_gateway_turn_visible(
+    before_messages: list,
+    current_messages: list,
+    *,
+    user_text: str,
+) -> bool:
+    """Prove this turn added a matching user row and later assistant row."""
+    remaining_before: dict[tuple, int] = {}
+    for message in before_messages or []:
+        key = _canonical_message_identity(message)
+        remaining_before[key] = remaining_before.get(key, 0) + 1
+
+    new_messages = []
+    for message in current_messages or []:
+        key = _canonical_message_identity(message)
+        remaining = remaining_before.get(key, 0)
+        if remaining:
+            remaining_before[key] = remaining - 1
+        else:
+            new_messages.append(message)
+
+    requested = " ".join(str(user_text or "").split())
+    for index, message in enumerate(new_messages):
+        if not isinstance(message, dict) or message.get("role") != "user":
+            continue
+        if _canonical_message_text(message) != requested:
+            continue
+        return any(
+            isinstance(candidate, dict) and candidate.get("role") == "assistant"
+            for candidate in new_messages[index + 1 :]
+        )
+    return False
+
+
+def _wait_for_canonical_gateway_turn(
+    session_id: str,
+    before_messages: list,
+    *,
+    user_text: str,
+    profile: str | None,
+    timeout: float = 2.0,
+    poll_interval: float = 0.05,
+) -> list | None:
+    """Return state.db messages only after the just-finished turn is visible."""
+    deadline = time.monotonic() + max(0.0, float(timeout))
+    while True:
+        try:
+            from api.models import get_cli_session_messages
+
+            current = list(
+                get_cli_session_messages(session_id, profile=profile) or []
+            )
+        except Exception:
+            logger.debug(
+                "Failed to read canonical Gateway transcript for session %s",
+                session_id,
+                exc_info=True,
+            )
+            current = []
+        if _canonical_gateway_turn_visible(
+            before_messages,
+            current,
+            user_text=user_text,
+        ):
+            return current
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return None
+        time.sleep(min(max(0.0, poll_interval), remaining))
+
+
 def _cleanup_gateway_pending_mirror(session_id: str) -> None:
     try:
         from api.route_approvals import (
@@ -583,14 +694,16 @@ def _run_gateway_chat_streaming(
     *,
     model_provider=None,
     goal_related=False,
+    canonical_messaging_session=False,
 ):
     """Bridge a WebUI chat turn through Hermes Gateway's API server.
 
     This default-off path keeps the browser contract unchanged: /api/chat/start
     still returns a local stream_id and /api/chat/stream still receives WebUI SSE
     event names. The worker translates OpenAI-compatible streaming chunks from
-    the configured Gateway API server into those local events and persists the
-    final user/assistant turn back into the WebUI session.
+    the configured Gateway API server into those local events. WebUI-owned
+    sessions persist the final turn in their sidecar; messaging sessions keep
+    Hermes state.db as the canonical transcript and use the sidecar as metadata.
     """
     q = STREAMS.get(stream_id)
     if q is None:
@@ -648,8 +761,40 @@ def _run_gateway_chat_streaming(
     s = None
     final_text = ""
     usage = {"input_tokens": 0, "output_tokens": 0, "estimated_cost": 0}
+    is_messaging_sidecar = bool(canonical_messaging_session)
+    canonical_before_messages: list = []
+    canonical_messages: list | None = None
+    retain_pending_on_failure = bool(canonical_messaging_session)
+    user_msg = None
+    assistant_msg = None
     try:
         s = get_session(session_id)
+        if canonical_messaging_session:
+            try:
+                from api.models import get_cli_session_messages
+
+                canonical_before_messages = list(
+                    get_cli_session_messages(
+                        session_id,
+                        profile=getattr(s, "profile", None),
+                    )
+                    or []
+                )
+            except Exception:
+                logger.debug(
+                    "Failed to capture canonical Gateway transcript before dispatch",
+                    exc_info=True,
+                )
+                put_gateway_event(
+                    "apperror",
+                    {
+                        "label": "Canonical transcript unavailable",
+                        "type": "gateway_canonical_unavailable",
+                        "message": "Hermes state.db could not be read before this turn, so the request was not sent.",
+                        "hint": "Retry after the Hermes Gateway transcript store is available.",
+                    },
+                )
+                return
         from api.config import get_config  # imported lazily to avoid config-cycle churn
 
         cfg = get_config()
@@ -901,6 +1046,29 @@ def _run_gateway_chat_streaming(
                 "hint": "Check that Hermes Gateway API server is running and reachable.",
             })
             return
+        if canonical_messaging_session:
+            canonical_messages = _wait_for_canonical_gateway_turn(
+                session_id,
+                canonical_before_messages,
+                user_text=str(msg_text or ""),
+                profile=getattr(s, "profile", None),
+            )
+            if canonical_messages is None:
+                put_gateway_event(
+                    "apperror",
+                    {
+                        "label": "Canonical transcript not confirmed",
+                        "type": "gateway_canonical_unconfirmed",
+                        "message": "Gateway completed, but this turn was not confirmed in Hermes state.db.",
+                        "hint": "The pending prompt was retained for recovery; inspect Gateway health before retrying.",
+                    },
+                )
+                return
+            # The canonical turn now exists and cannot be rolled back by a late
+            # WebUI Stop. From this point onward, pending state must be cleared
+            # even if cancellation races with sidecar metadata writeback;
+            # retaining it would offer a retry for an already-committed turn.
+            retain_pending_on_failure = False
         with _get_session_agent_lock(session_id):
             s = get_session(session_id)
             if not _stream_writeback_is_current(s, stream_id):
@@ -943,43 +1111,50 @@ def _run_gateway_chat_streaming(
                 )
             except Exception:
                 logger.debug("Failed to stamp stable ids on gateway turn rows", exc_info=True)
-            s.context_messages = previous_context + [user_msg, assistant_msg]
-            try:
-                from api.streaming import _is_context_compression_marker
 
-                display_context = [
-                    msg
-                    for msg in previous_context
-                    if not _is_context_compression_marker(msg)
-                ]
-            except Exception:
-                logger.debug("Failed to filter gateway display context markers", exc_info=True)
-                display_context = previous_context
-            display = merge_session_messages_append_only(
-                previous_messages,
-                display_context,
-            )
-            try:
-                from api.streaming import _merge_display_messages_after_agent_result
+            if is_messaging_sidecar:
+                # state.db owns the transcript. The chat-start path skipped the
+                # eager sidecar checkpoint, so finalization only clears pending
+                # metadata after the canonical turn was proven above.
+                pass
+            else:
+                s.context_messages = previous_context + [user_msg, assistant_msg]
+                try:
+                    from api.streaming import _is_context_compression_marker
 
-                s.messages = _merge_display_messages_after_agent_result(
-                    display,
-                    previous_context,
-                    s.context_messages,
-                    str(msg_text or ""),
-                    source=pending_source,
+                    display_context = [
+                        msg
+                        for msg in previous_context
+                        if not _is_context_compression_marker(msg)
+                    ]
+                except Exception:
+                    logger.debug("Failed to filter gateway display context markers", exc_info=True)
+                    display_context = previous_context
+                display = merge_session_messages_append_only(
+                    previous_messages,
+                    display_context,
                 )
-            except Exception:
-                logger.debug("Failed to merge gateway display transcript", exc_info=True)
-                # Avoid duplicating the eager-save checkpointed user message.
-                if display:
-                    latest = display[-1]
-                    if isinstance(latest, dict) and latest.get("role") == "user":
-                        latest_text = " ".join(str(latest.get("content") or "").split())
-                        msg_norm = " ".join(str(msg_text or "").split())
-                        if latest_text == msg_norm:
-                            display = display[:-1]
-                s.messages = display + [user_msg, assistant_msg]
+                try:
+                    from api.streaming import _merge_display_messages_after_agent_result
+
+                    s.messages = _merge_display_messages_after_agent_result(
+                        display,
+                        previous_context,
+                        s.context_messages,
+                        str(msg_text or ""),
+                        source=pending_source,
+                    )
+                except Exception:
+                    logger.debug("Failed to merge gateway display transcript", exc_info=True)
+                    # Avoid duplicating the eager-save checkpointed user message.
+                    if display:
+                        latest = display[-1]
+                        if isinstance(latest, dict) and latest.get("role") == "user":
+                            latest_text = " ".join(str(latest.get("content") or "").split())
+                            msg_norm = " ".join(str(msg_text or "").split())
+                            if latest_text == msg_norm:
+                                display = display[:-1]
+                    s.messages = display + [user_msg, assistant_msg]
             s.active_stream_id = None
             s.pending_user_message = None
             s.pending_attachments = None
@@ -1015,6 +1190,8 @@ def _run_gateway_chat_streaming(
                 _restore_cancelled_success_writeback()
                 return
             success_writeback_committed = True
+            if is_messaging_sidecar:
+                retain_pending_on_failure = False
         try:
             from api.goals import evaluate_goal_after_turn, has_active_goal
             from api.profiles import get_hermes_home_for_profile
@@ -1066,6 +1243,25 @@ def _run_gateway_chat_streaming(
             )
         from api.streaming import _session_payload_with_full_messages
         gateway_session_payload = _session_payload_with_full_messages(s, tool_calls=[])
+        if is_messaging_sidecar:
+            # Canonical persistence was proven before sidecar finalization. Use
+            # that exact read for the terminal payload; never invent a fallback
+            # turn that may not exist in state.db.
+            payload_messages = []
+            try:
+                from api.routes import _merged_session_messages_for_display
+
+                payload_messages = _merged_session_messages_for_display(
+                    s,
+                    list(canonical_messages or []),
+                )
+            except Exception:
+                logger.debug(
+                    "Failed to build canonical Gateway messaging transcript",
+                    exc_info=True,
+                )
+            gateway_session_payload["messages"] = payload_messages
+            gateway_session_payload["message_count"] = len(payload_messages)
         put_gateway_event("done", {"session": redact_session_data(gateway_session_payload), "usage": usage})
         put_gateway_event("stream_end", {"session_id": session_id})
     except urllib.error.HTTPError as exc:
@@ -1089,7 +1285,16 @@ def _run_gateway_chat_streaming(
         if s is not None:
             try:
                 with _get_session_agent_lock(session_id):
-                    _clear_gateway_pending_state(get_session(session_id), stream_id)
+                    current = get_session(session_id)
+                    if retain_pending_on_failure:
+                        # The external call did not reach a proven canonical
+                        # commit. Release only the dead stream lease so the
+                        # pending prompt remains recoverable and retryable.
+                        if _stream_writeback_is_current(current, stream_id):
+                            current.active_stream_id = None
+                            current.save()
+                    else:
+                        _clear_gateway_pending_state(current, stream_id)
             except Exception:
                 logger.debug("Failed to clear gateway stream state", exc_info=True)
             _cleanup_gateway_pending_mirror(session_id)

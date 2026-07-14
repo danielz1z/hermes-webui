@@ -83,18 +83,22 @@ def test_materialize_rejects_stored_readonly_session():
             routes._get_or_materialize_session("ro_stored")
 
 
-def test_materialize_allows_stored_messaging_session_without_readonly():
-    """A stored messaging session that ALREADY owns its sidecar is mutable on the
-    happy path (the messaging-fork concern only applies to the materialize
-    fallback that would CREATE a sidecar). Only an explicit read_only flag blocks
-    a stored session."""
+def test_materialize_allows_stored_messaging_session_with_chat_ownership_grant():
+    """A stored messaging viewport is mutable only with a chat ownership grant.
+
+    This keeps state.db authoritative while allowing browser continuation through
+    the same Hermes runtime. Every ordinary mutation route omits this grant.
+    """
     import api.routes as routes
 
     msg = SimpleNamespace(session_id="msg_stored", profile="default", messages=[],
                           session_source="messaging", source_tag="telegram", read_only=False)
     with patch("api.routes.get_session", return_value=msg), \
          patch("api.routes._ensure_full_session_before_mutation", return_value=msg):
-        out = routes._get_or_materialize_session("msg_stored")
+        out = routes._get_or_materialize_session(
+            "msg_stored",
+            allow_messaging_viewport=True,
+        )
     assert out is msg
 
 
